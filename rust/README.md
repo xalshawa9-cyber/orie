@@ -15,5 +15,7 @@ Build on Windows with:
 ```powershell
 cargo test --manifest-path rust/Cargo.toml --target x86_64-pc-windows-msvc
 cargo build --release --manifest-path rust/Cargo.toml --target x86_64-pc-windows-msvc
-makensis /V3 /DAPP_VERSION=0.1.0 rust/installer.nsi
+Push-Location rust
+makensis /V3 /DAPP_VERSION=0.1.0 installer.nsi
+Pop-Location
 ```
