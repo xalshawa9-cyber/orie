@@ -45,7 +45,13 @@ jobs:
         run: choco install nsis --yes --no-progress
 
       - name: Build per-user x64 installer
-        run: makensis /V3 /DAPP_VERSION=0.1.0 rust/installer.nsi
+        shell: pwsh
+        run: |
+          $makensis = Join-Path ([Environment]::GetFolderPath("ProgramFilesX86")) "NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            throw "NSIS was not found at $makensis"
+          }
+          & $makensis /V3 /DAPP_VERSION=0.1.0 rust/installer.nsi
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
