@@ -35,7 +35,10 @@ use windows::{
                 DWRITE_MEASURING_MODE_NATURAL,
             },
             Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-            Gdi::{BeginPaint, EndPaint, UpdateWindow, PAINTSTRUCT},
+            Gdi::{
+                BeginPaint, EndPaint, GetSysColor, UpdateWindow, COLOR_WINDOW, COLOR_WINDOWTEXT,
+                PAINTSTRUCT,
+            },
         },
         System::{
             Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -43,8 +46,8 @@ use windows::{
             Threading::CreateMutexW,
         },
         UI::{
-            Controls::EM_SETCUEBANNER,
-            Input::KeyboardAndMouse::SetFocus,
+            Controls::{EM_SETCUEBANNER, EM_SETSEL},
+            Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_L},
             Shell::{DefSubclassProc, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
@@ -54,19 +57,20 @@ use windows::{
                 SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
                 CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, IDC_ARROW,
                 MB_ICONERROR, MB_OK, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-                WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_EX_CLIENTEDGE,
-                WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+                WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+                WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
             },
         },
     },
 };
 
 use webview2_com::{
-    take_pwstr, CoTaskMemPWSTR, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     Microsoft::Web::WebView2::Win32::{
         CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-        ICoreWebView2, ICoreWebView2Controller,
+        ICoreWebView2, ICoreWebView2Controller, COREWEBVIEW2_KEY_EVENT_KIND,
+        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     },
 };
 
@@ -162,7 +166,7 @@ pub fn run() -> Result<()> {
             Default::default(),
             CLASS_NAME,
             w!("Orie"),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1180,
@@ -284,6 +288,35 @@ fn start_webview(hwnd: HWND, data_dir: &Path) -> Result<()> {
                             .Settings()?
                             .SetAreDefaultContextMenusEnabled(false)?;
                     }
+                    let accelerator_handler = AcceleratorKeyPressedEventHandler::create(Box::new(
+                        move |_controller, args| {
+                            if let Some(args) = args {
+                                let mut key_event_kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
+                                let mut virtual_key = 0;
+                                unsafe {
+                                    args.KeyEventKind(&mut key_event_kind)?;
+                                    args.VirtualKey(&mut virtual_key)?;
+                                    if key_event_kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                                        && virtual_key == VK_L.0 as u32
+                                        && GetKeyState(VK_CONTROL.0 as i32) < 0
+                                    {
+                                        if let Some(state) = state_mut(hwnd) {
+                                            args.SetHandled(true)?;
+                                            focus_address(state.address);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
+                    ));
+                    let mut accelerator_token = 0;
+                    unsafe {
+                        controller.add_AcceleratorKeyPressed(
+                            &accelerator_handler,
+                            &mut accelerator_token,
+                        )?;
+                    }
 
                     if let Some(state) = state_mut(hwnd) {
                         state.controller = Some(controller);
@@ -292,6 +325,11 @@ fn start_webview(hwnd: HWND, data_dir: &Path) -> Result<()> {
                             if let Err(error) = navigate(&webview, &url) {
                                 show_runtime_error(hwnd, &format!("Could not navigate: {error}"));
                             }
+                        } else if let Err(error) = show_start_page(&webview) {
+                            show_runtime_error(
+                                hwnd,
+                                &format!("Could not show the start page: {error}"),
+                            );
                         }
                         let started = *STARTED.get_or_init(Instant::now);
                         if let Err(error) =
@@ -327,6 +365,38 @@ fn start_webview(hwnd: HWND, data_dir: &Path) -> Result<()> {
 fn navigate(webview: &ICoreWebView2, url: &str) -> Result<()> {
     let url = CoTaskMemPWSTR::from(url);
     unsafe { webview.Navigate(*url.as_ref().as_pcwstr()) }
+}
+
+fn show_start_page(webview: &ICoreWebView2) -> Result<()> {
+    let background = unsafe { GetSysColor(COLOR_WINDOW) };
+    let foreground = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
+    let background = format!(
+        "#{:02x}{:02x}{:02x}",
+        background & 0xFF,
+        (background >> 8) & 0xFF,
+        (background >> 16) & 0xFF
+    );
+    let foreground = format!(
+        "#{:02x}{:02x}{:02x}",
+        foreground & 0xFF,
+        (foreground >> 8) & 0xFF,
+        (foreground >> 16) & 0xFF
+    );
+    let html = format!(
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\"><style>\
+         html,body{{min-height:100%;margin:0;background:{background};color:{foreground};font-family:'Segoe UI',sans-serif}}\
+         body{{display:grid;place-items:center}}main{{text-align:center}}h1{{font-size:2rem;font-weight:500}}\
+         p{{opacity:.72}}</style><main><h1>Orie</h1><p>Search or enter an address above.</p></main>"
+    );
+    let html = CoTaskMemPWSTR::from(html.as_str());
+    unsafe { webview.NavigateToString(*html.as_ref().as_pcwstr()) }
+}
+
+fn focus_address(address: HWND) {
+    unsafe {
+        let _ = SetFocus(Some(address));
+        SendMessageW(address, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+    }
 }
 
 fn state_mut(hwnd: HWND) -> Option<&'static mut AppState> {
@@ -585,6 +655,13 @@ unsafe extern "system" fn address_subclass(
     _subclass_id: usize,
     parent_data: usize,
 ) -> LRESULT {
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+        && wparam.0 == VK_L.0 as usize
+        && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+    {
+        focus_address(hwnd);
+        return LRESULT(0);
+    }
     if message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
         && wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 as usize
     {
