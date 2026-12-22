@@ -15,6 +15,8 @@ jobs:
     name: Windows x64 build and installer
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/rust/target
     steps:
       - uses: actions/checkout@v4
 
@@ -48,6 +50,9 @@ jobs:
         shell: pwsh
         working-directory: rust
         run: |
+          if (-not (Test-Path "target\x86_64-pc-windows-msvc\release\orie.exe")) {
+            throw "Cargo did not produce the expected x64 executable"
+          }
           $makensis = Join-Path ([Environment]::GetFolderPath("ProgramFilesX86")) "NSIS\makensis.exe"
           if (-not (Test-Path $makensis)) {
             throw "NSIS was not found at $makensis"
