@@ -88,7 +88,8 @@ struct App {
     focus_page: bool,
     log: PathBuf,
     started: Instant,
-    said_ready: bool,
+    /// Startup events already in the log.
+    logged: HashSet<&'static str>,
 }
 
 thread_local! {
@@ -178,7 +179,7 @@ pub fn run() -> Result<()> {
             focus_page: false,
             log,
             started,
-            said_ready: false,
+            logged: HashSet::new(),
         })
     });
 
@@ -381,9 +382,7 @@ fn from_interface(source: &str, message: &str) {
         return;
     };
     post(&answer.reply);
-    let first = with(|app| !std::mem::replace(&mut app.said_ready, true));
-    if first == Some(true) {
-        log_timing("interface-ready");
+    if log_once("interface-ready") {
         focus_current();
     }
     run_effects(answer.effects);
@@ -608,6 +607,7 @@ fn watch_page(id: &str, view: &View) -> Result<()> {
         webview.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
                 change(&tab, |t| t.loading = false);
+                log_once("page-loaded");
                 Ok(())
             })),
             &mut token,
@@ -763,6 +763,7 @@ fn sync(state: bool) {
                         bottom: px(s.y + s.height),
                     });
                     let _ = controller.SetIsVisible(true);
+                    log_once("page-shown");
                 }
                 None => {
                     let _ = controller.SetIsVisible(false);
@@ -906,6 +907,15 @@ fn write_line(path: &Path, line: &str) -> std::io::Result<()> {
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(file, "{line}")
+}
+
+/// Log `event` the first time it happens. True that time.
+fn log_once(event: &'static str) -> bool {
+    let first = with(|app| app.logged.insert(event)) == Some(true);
+    if first {
+        log_timing(event);
+    }
+    first
 }
 
 fn show_error(message: &str) {

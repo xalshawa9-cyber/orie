@@ -58,6 +58,41 @@ jobs:
       - name: Test the bridge
         run: node --test rust/ui/bridge.test.mjs
 
+      - name: Launch Orie and load a page
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force smoke\ui | Out-Null
+          Copy-Item rust\target\x86_64-pc-windows-msvc\release\orie.exe smoke
+          Copy-Item out\ui\* smoke\ui -Recurse
+          $log = Join-Path $env:LOCALAPPDATA "Orie\logs\startup.log"
+          $orie = Start-Process smoke\orie.exe -ArgumentList "https://example.com" -PassThru
+          $wanted = "interface-ready", "page-shown", "page-loaded"
+          $missing = $wanted
+          for ($i = 0; $i -lt 60 -and $missing; $i++) {
+            Start-Sleep 1
+            $text = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
+            $missing = @($wanted | Where-Object { $text -notmatch $_ })
+          }
+          Start-Sleep 3
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $shot = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+          [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+          $shot.Save("$PWD\smoke.png")
+          if (Test-Path $log) { Get-Content $log }
+          $running = -not $orie.HasExited
+          if ($running) { Stop-Process -Id $orie.Id }
+          if (-not $running) { throw "Orie exited during the test" }
+          if ($missing) { throw "Never logged: $($missing -join ', ')" }
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orie-screenshot
+          path: smoke.png
+          if-no-files-found: ignore
+
       - name: Install NSIS
         run: choco install nsis --yes --no-progress
 
