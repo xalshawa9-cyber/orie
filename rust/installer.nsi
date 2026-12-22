@@ -52,7 +52,7 @@ FunctionEnd
 Section "Orie" SEC_ORIE
   SetShellVarContext current
   SetOutPath "$INSTDIR"
-  File "target/x86_64-pc-windows-msvc/release/orie.exe"
+  File "target\x86_64-pc-windows-msvc\release\orie.exe"
   WriteUninstaller "$INSTDIR\Uninstall-Orie.exe"
 
   WriteRegStr HKCU "Software\Orie" "InstallPath" "$INSTDIR"
