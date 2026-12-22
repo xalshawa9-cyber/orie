@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[allow(dead_code)] // wired into the window in the next step
+mod bridge;
 #[cfg(windows)]
 mod win;
 
