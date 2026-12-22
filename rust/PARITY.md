@@ -14,15 +14,15 @@ Spec: README.md, studio/, src/main. The command names are the `handle(...)` call
 ## Risks to prove first
 
 - A transparent overlay WebView2 over a page, with clicks outside it reaching the page.
-- The Solid interface running unchanged on the bridge in `rust/ui/bridge.js`.
 
 ## Already in Orie
 
 | Item | Status |
 |---|---|
-| Native window, one page, address box (temporary, to be replaced by Oriel's interface) | partial |
+| Oriel's interface in the window, window buttons, move and resize | partial |
+| Tabs: open, switch, close; address field; back, forward, reload | partial |
 | x64 per-user installer beside Oriel, built by GitHub Actions | partial |
-| Bridge protocol (`rust/src/bridge.rs`, `rust/ui/bridge.js`), not yet wired into the window | partial |
+| Bridge (`rust/src/bridge.rs`, `rust/ui/bridge.js`) | partial |
 
 ## 1. Window and frame
 

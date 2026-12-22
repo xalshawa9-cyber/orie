@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - "rust/**"
+      - "src/ui/**"
+      - "src/shared/**"
       - ".github/workflows/rust.yml"
   workflow_dispatch:
 
@@ -42,6 +44,19 @@ jobs:
 
       - name: Build Orie
         run: cargo build --locked --release --manifest-path rust/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Build Oriel's interface
+        run: |
+          npm ci --ignore-scripts
+          npx vite build
+
+      - name: Test the bridge
+        run: node --test rust/ui/bridge.test.mjs
 
       - name: Install NSIS
         run: choco install nsis --yes --no-progress

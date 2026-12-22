@@ -53,6 +53,11 @@ Section "Orie" SEC_ORIE
   SetShellVarContext current
   SetOutPath "$INSTDIR"
   File "target\x86_64-pc-windows-msvc\release\orie.exe"
+  ; Oriel's interface, built by Vite. Cleared first so no old files stay.
+  RMDir /r "$INSTDIR\ui"
+  SetOutPath "$INSTDIR\ui"
+  File /r /x *.map "..\out\ui\*.*"
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall-Orie.exe"
 
   WriteRegStr HKCU "Software\Orie" "InstallPath" "$INSTDIR"
@@ -97,6 +102,7 @@ Section "Uninstall"
   DeleteRegKey HKCU "Software\Classes\OrieHTML"
   DeleteRegKey HKCU "Software\Orie\Capabilities"
   DeleteRegKey HKCU "Software\Orie"
+  RMDir /r "$INSTDIR\ui"
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\Uninstall-Orie.exe"
   RMDir "$INSTDIR"

@@ -1,108 +1,108 @@
-// Native window and first WebView2 page. See studio/01 §1.12, §1.19,
-// studio/02 §2.1, §2.4, studio/03 §1.2, §1.6, and PIANO.md §3.
+//! The window: Oriel's interface in one WebView2 filling it, and a WebView2
+//! per tab placed where the interface measured the page's card.
+//!
+//! Rule for `APP`: never call Windows or WebView2 while it is borrowed. Such
+//! calls can come straight back into this file.
 
 use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
     env,
-    ffi::c_void,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::OnceLock,
-    thread,
     time::Instant,
 };
 
+use serde_json::{json, Value};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoTaskMemPWSTR,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, HistoryChangedEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    WebMessageReceivedEventHandler,
+};
 use windows::{
-    core::{w, Error, Result, PCWSTR, PWSTR},
+    core::{w, Error, Interface, Result, BOOL, PCWSTR, PWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT,
-            RECT, WPARAM,
+            CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, E_FAIL, HINSTANCE, HWND,
+            LPARAM, LRESULT, POINT, RECT, WPARAM,
         },
-        Graphics::{
-            Direct2D::Common::{
-                D2D1_ALPHA_MODE_UNKNOWN, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
-            },
-            Direct2D::{
-                D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
-                D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-                D2D1_RENDER_TARGET_PROPERTIES,
-            },
-            DirectWrite::{
-                DWriteCreateFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_MEASURING_MODE_NATURAL,
-            },
-            Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-            Gdi::{
-                BeginPaint, EndPaint, GetSysColor, UpdateWindow, COLOR_WINDOW, COLOR_WINDOWTEXT,
-                PAINTSTRUCT,
-            },
-        },
+        Graphics::Gdi::{CreateSolidBrush, UpdateWindow},
         System::{
             Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
             LibraryLoader::GetModuleHandleW,
             Threading::CreateMutexW,
         },
         UI::{
-            Controls::{EM_SETCUEBANNER, EM_SETSEL},
-            Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_L},
-            Shell::{DefSubclassProc, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass},
-            WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW,
-                GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW,
-                GetWindowTextW, LoadCursorW, MessageBoxW, MoveWindow, PostMessageW,
-                PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
-                SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW,
-                CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, IDC_ARROW,
-                MB_ICONERROR, MB_OK, MSG, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
-                WM_DESTROY, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-                WS_EX_CLIENTEDGE, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+            HiDpi::{
+                GetDpiForWindow, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             },
+            Input::KeyboardAndMouse::{
+                GetKeyState, ReleaseCapture, VK_CONTROL, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU,
+                VK_RIGHT, VK_SHIFT,
+            },
+            Shell::SetCurrentProcessExplicitAppUserModelID,
+            WindowsAndMessaging::*,
         },
     },
 };
 
-use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, CoTaskMemPWSTR,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    Microsoft::Web::WebView2::Win32::{
-        CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-        ICoreWebView2, ICoreWebView2Controller, COREWEBVIEW2_KEY_EVENT_KIND,
-        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    },
+use crate::{
+    bridge,
+    model::{Effect, Model},
 };
 
 const CLASS_NAME: PCWSTR = w!("OrieNativeWindowV1");
 const APP_ID: PCWSTR = w!("Orie.Browser.Standalone");
-const ADDRESS_ID: usize = 1001;
-const NAVIGATE_ID: usize = 1002;
-const HEADER_HEIGHT: i32 = 64;
-const WM_START_WEBVIEW: u32 = WM_APP + 1;
+const BRIDGE_JS: &str = include_str!("../ui/bridge.js");
+/// A shortcut, handled after WebView2's key event has returned.
+const WM_ORIE_KEY: u32 = WM_APP + 1;
 
-static STARTED: OnceLock<Instant> = OnceLock::new();
+const KEY_FIELD: usize = 1;
+const KEY_NEW: usize = 2;
+const KEY_CLOSE: usize = 3;
+const KEY_RELOAD: usize = 4;
+const KEY_BACK: usize = 5;
+const KEY_FORWARD: usize = 6;
+const KEY_ESCAPE: usize = 7;
 
-struct Graphics {
-    d2d: ID2D1Factory,
-    text: IDWriteTextFormat,
-    target: Option<ID2D1HwndRenderTarget>,
+struct View {
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
 }
 
-struct AppState {
-    address: HWND,
-    controller: Option<ICoreWebView2Controller>,
-    webview: Option<ICoreWebView2>,
-    pending_url: Option<String>,
-    graphics: Option<Graphics>,
-    data_dir: PathBuf,
-    log_path: PathBuf,
-    navigation_logged: bool,
+struct App {
+    hwnd: HWND,
+    model: Model,
+    environment: Option<ICoreWebView2Environment>,
+    interface: Option<View>,
+    pages: HashMap<String, View>,
+    /// Tabs whose page is being made.
+    making: HashSet<String>,
+    /// The page gets the keys once it is on screen.
+    focus_page: bool,
+    log: PathBuf,
+    started: Instant,
+    said_ready: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
 pub fn run() -> Result<()> {
-    let started = *STARTED.get_or_init(Instant::now);
+    let started = Instant::now();
     unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         SetCurrentProcessExplicitAppUserModelID(APP_ID)?;
     }
@@ -110,57 +110,33 @@ pub fn run() -> Result<()> {
     let mutex_name = w!("Local\\OrieBrowser-7B7B0C7C-A1D4-45DC-9FA7-039F768E10DE");
     let mutex = unsafe { CreateMutexW(None, false, mutex_name)? };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let existing = unsafe { FindWindowW(CLASS_NAME, PCWSTR::null()) };
-        if let Ok(existing) = existing {
-            unsafe {
+        unsafe {
+            if let Ok(existing) = FindWindowW(CLASS_NAME, PCWSTR::null()) {
                 let _ = SetForegroundWindow(existing);
             }
-        }
-        unsafe {
             let _ = CloseHandle(mutex);
             CoUninitialize();
         }
         return Ok(());
     }
 
-    let local_app_data = env::var_os("LOCALAPPDATA")
+    let local = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .ok_or_else(|| {
-            Error::new(
-                windows::core::HRESULT(0x80004005u32 as i32),
-                "LOCALAPPDATA is unavailable",
-            )
-        })?;
-    let data_dir = local_app_data.join("Orie");
-    let log_path = data_dir.join("logs").join("startup.log");
-    let webview_data = data_dir.join("WebView2");
+        .ok_or_else(|| Error::new(E_FAIL, "LOCALAPPDATA is unavailable"))?;
+    let data = local.join("Orie");
+    let log = data.join("logs").join("startup.log");
 
-    let mut state = Box::new(AppState {
-        address: HWND::default(),
-        controller: None,
-        webview: None,
-        pending_url: env::args()
-            .nth(1)
-            .and_then(|arg| crate::resolve_address(&arg)),
-        graphics: None,
-        data_dir: webview_data,
-        log_path: log_path.clone(),
-        navigation_logged: false,
-    });
-
-    let instance = unsafe { GetModuleHandleW(None)? };
+    let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
     let class = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(window_proc),
-        hInstance: HINSTANCE(instance.0),
+        hInstance: instance,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+        // Dark from the first frame, before the interface has loaded.
+        hbrBackground: unsafe { CreateSolidBrush(COLORREF(0x0014_1414)) },
         lpszClassName: CLASS_NAME,
         ..Default::default()
     };
-    unsafe {
-        RegisterClassW(&class);
-    }
-
+    unsafe { RegisterClassW(&class) };
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -170,53 +146,67 @@ pub fn run() -> Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1180,
-            780,
+            720,
             None,
             None,
-            Some(HINSTANCE(instance.0)),
-            Some((&mut *state as *mut AppState).cast::<c_void>()),
+            Some(instance),
+            None,
         )?
     };
 
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = UpdateWindow(hwnd);
-        let _ = SetFocus(Some(state.address));
-    }
-    if let Some(url) = state.pending_url.clone() {
-        let text = wide(&url);
-        unsafe {
-            let _ = SetWindowTextW(state.address, PCWSTR(text.as_ptr()));
+    let mut model = Model::new();
+    if let Some(url) = env::args()
+        .nth(1)
+        .and_then(|a| crate::address::resolve_address(&a))
+    {
+        // The blank first tab goes where the command line says.
+        let id = model.active.clone();
+        if let Some(tab) = model.tab_mut(&id) {
+            tab.title = url.clone();
+            tab.url = url;
+            tab.loading = true;
         }
     }
-
-    let data_dir = state.data_dir.clone();
-    let startup_log = log_path.clone();
-    let hwnd_value = hwnd.0 as isize;
-    thread::spawn(move || {
-        let dialog_hwnd = HWND(hwnd_value as *mut c_void);
-        if let Err(error) = fs::create_dir_all(&data_dir) {
-            show_runtime_error(
-                dialog_hwnd,
-                &format!("Could not create Orie data folder: {error}"),
-            );
-            return;
-        }
-        if let Err(error) = log_timing(&startup_log, started, "window-visible/address-ready") {
-            show_runtime_error(
-                dialog_hwnd,
-                &format!("Could not write startup timing log: {error}"),
-            );
-        }
-        unsafe {
-            let _ = PostMessageW(Some(dialog_hwnd), WM_START_WEBVIEW, WPARAM(0), LPARAM(0));
-        }
+    APP.with(|app| {
+        *app.borrow_mut() = Some(App {
+            hwnd,
+            model,
+            environment: None,
+            interface: None,
+            pages: HashMap::new(),
+            making: HashSet::new(),
+            focus_page: false,
+            log,
+            started,
+            said_ready: false,
+        })
     });
 
+    unsafe {
+        // Ask for WM_NCCALCSIZE again, now that the window exists.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+    }
+    log_timing("window-visible");
+
+    if let Err(error) = start(data.join("WebView2")) {
+        show_error(&format!(
+            "WebView2 could not start. Install the Microsoft Edge WebView2 Runtime from https://go.microsoft.com/fwlink/p/?LinkId=2124703\n\n{error}"
+        ));
+    }
+
     let mut message = MSG::default();
-    let message_result = loop {
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0).0 };
-        match result {
+    let result = loop {
+        match unsafe { GetMessageW(&mut message, None, 0, 0).0 } {
             -1 => break Err(Error::from_thread()),
             0 => break Ok(()),
             _ => unsafe {
@@ -226,182 +216,599 @@ pub fn run() -> Result<()> {
         }
     };
 
-    drop(state);
+    let app = APP.with(|app| app.borrow_mut().take());
+    if let Some(app) = app {
+        for view in app.pages.values().chain(app.interface.iter()) {
+            unsafe {
+                let _ = view.controller.Close();
+            }
+        }
+    }
     unsafe {
         let _ = CloseHandle(mutex);
         CoUninitialize();
     }
-    message_result
+    result
 }
 
-fn start_webview(hwnd: HWND, data_dir: &Path) -> Result<()> {
-    let mut browser_version = PWSTR::null();
-    unsafe {
-        GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut browser_version)?;
-    }
-    let _browser_version = take_pwstr(browser_version);
-    let folder = wide(&data_dir.to_string_lossy());
-    let environment_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-        move |result, environment| {
-            if let Err(error) = result {
-                show_runtime_error(
-                    hwnd,
-                    &format!(
-                        "Microsoft Edge WebView2 Runtime is required. Download it from https://go.microsoft.com/fwlink/p/?LinkId=2124703\n\n{error}"
-                    ),
-                );
-                return Ok(());
-            }
+/// Make the WebView2 environment, then the interface in it.
+fn start(data: PathBuf) -> Result<()> {
+    fs::create_dir_all(&data).map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+    let folder = wide(&data.to_string_lossy());
+    let handler =
+        CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(|result, environment| {
+            result?;
             let Some(environment) = environment else {
-                show_runtime_error(hwnd, "WebView2 did not return an environment.");
+                show_error("WebView2 did not return an environment.");
                 return Ok(());
             };
-
-            let controller_handler = CreateCoreWebView2ControllerCompletedHandler::create(
-                Box::new(move |result, controller| {
-                    if let Err(error) = result {
-                        show_runtime_error(
-                            hwnd,
-                            &format!("WebView2 could not create the page view.\n\n{error}"),
-                        );
-                        return Ok(());
-                    }
-                    let Some(controller) = controller else {
-                        show_runtime_error(hwnd, "WebView2 did not return a page controller.");
-                        return Ok(());
-                    };
-
-                    let mut bounds = RECT::default();
-                    unsafe {
-                        GetClientRect(hwnd, &mut bounds)?;
-                        controller.SetBounds(RECT {
-                            left: 0,
-                            top: HEADER_HEIGHT,
-                            right: bounds.right,
-                            bottom: bounds.bottom.max(HEADER_HEIGHT),
-                        })?;
-                        controller.SetIsVisible(true)?;
-                    }
-                    let webview = unsafe { controller.CoreWebView2()? };
-                    unsafe {
-                        webview
-                            .Settings()?
-                            .SetAreDefaultContextMenusEnabled(false)?;
-                    }
-                    let accelerator_handler = AcceleratorKeyPressedEventHandler::create(Box::new(
-                        move |_controller, args| {
-                            if let Some(args) = args {
-                                let mut key_event_kind = COREWEBVIEW2_KEY_EVENT_KIND(0);
-                                let mut virtual_key = 0;
-                                unsafe {
-                                    args.KeyEventKind(&mut key_event_kind)?;
-                                    args.VirtualKey(&mut virtual_key)?;
-                                    if key_event_kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                                        && virtual_key == VK_L.0 as u32
-                                        && GetKeyState(VK_CONTROL.0 as i32) < 0
-                                    {
-                                        if let Some(state) = state_mut(hwnd) {
-                                            args.SetHandled(true)?;
-                                            focus_address(state.address);
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(())
-                        },
-                    ));
-                    let mut accelerator_token = 0;
-                    unsafe {
-                        controller.add_AcceleratorKeyPressed(
-                            &accelerator_handler,
-                            &mut accelerator_token,
-                        )?;
-                    }
-
-                    if let Some(state) = state_mut(hwnd) {
-                        state.controller = Some(controller);
-                        state.webview = Some(webview.clone());
-                        if let Some(url) = state.pending_url.take() {
-                            if let Err(error) = navigate(&webview, &url) {
-                                show_runtime_error(hwnd, &format!("Could not navigate: {error}"));
-                            }
-                        } else if let Err(error) = show_start_page(&webview) {
-                            show_runtime_error(
-                                hwnd,
-                                &format!("Could not show the start page: {error}"),
-                            );
-                        }
-                        let started = *STARTED.get_or_init(Instant::now);
-                        if let Err(error) =
-                            log_timing(&state.log_path, started, "webview-controller-ready")
-                        {
-                            show_runtime_error(
-                                hwnd,
-                                &format!("Could not write startup timing log: {error}"),
-                            );
-                        }
-                    }
-                    Ok(())
-                }),
-            );
-            unsafe {
-                environment.CreateCoreWebView2Controller(hwnd, &controller_handler)?;
-            }
-            Ok(())
-        },
-    ));
-
+            with(|app| app.environment = Some(environment.clone()));
+            make_controller(&environment, |view| {
+                if let Err(error) = set_up_interface(view) {
+                    show_error(&format!("Could not load the interface: {error}"));
+                }
+            })
+        }));
     unsafe {
         CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
             PCWSTR(folder.as_ptr()),
             None,
-            &environment_handler,
+            &handler,
+        )
+    }
+}
+
+fn make_controller(
+    environment: &ICoreWebView2Environment,
+    done: impl FnOnce(View) + 'static,
+) -> Result<()> {
+    let Some(hwnd) = with(|app| app.hwnd) else {
+        return Ok(());
+    };
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |result, controller| {
+            if let Err(error) = result {
+                show_error(&format!("WebView2 could not make a view.\n\n{error}"));
+                return Ok(());
+            }
+            let Some(controller) = controller else {
+                return Ok(());
+            };
+            let webview = unsafe { controller.CoreWebView2()? };
+            if let Ok(c) = controller.cast::<ICoreWebView2Controller2>() {
+                unsafe {
+                    c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
+                        A: 255,
+                        R: 20,
+                        G: 20,
+                        B: 20,
+                    })?;
+                }
+            }
+            done(View {
+                controller,
+                webview,
+            });
+            Ok(())
+        },
+    ));
+    unsafe { environment.CreateCoreWebView2Controller(hwnd, &handler) }
+}
+
+fn set_up_interface(view: View) -> Result<()> {
+    let folder = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.join("ui")))
+        .filter(|ui| ui.join("index.html").is_file())
+        .ok_or_else(|| Error::new(E_FAIL, "the ui folder is missing; reinstall Orie"))?;
+    let webview = view.webview.clone();
+    let controller = view.controller.clone();
+    let mut token = 0i64;
+
+    unsafe {
+        let settings = webview.Settings()?;
+        settings.SetAreDefaultContextMenusEnabled(false)?;
+        settings.SetIsStatusBarEnabled(false)?;
+        settings.SetIsZoomControlEnabled(false)?;
+        settings.SetAreDevToolsEnabled(false)?;
+        // F5 and Ctrl+R must not reload the interface.
+        if let Ok(s) = settings.cast::<ICoreWebView2Settings3>() {
+            s.SetAreBrowserAcceleratorKeysEnabled(false)?;
+        }
+        let path = wide(&folder.to_string_lossy());
+        webview
+            .cast::<ICoreWebView2_3>()?
+            .SetVirtualHostNameToFolderMapping(
+                w!("ui.orie.invalid"),
+                PCWSTR(path.as_ptr()),
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+            )?;
+
+        webview.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut source = PWSTR::null();
+                let mut message = PWSTR::null();
+                args.Source(&mut source)?;
+                let source = take_pwstr(source);
+                args.WebMessageAsJson(&mut message)?;
+                from_interface(&source, &take_pwstr(message));
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // Nothing but the interface is ever shown in this view.
+        webview.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                if !take_pwstr(uri).starts_with(bridge::INTERFACE) {
+                    args.SetCancel(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
         )?;
     }
-    Ok(())
+    watch_keys(&controller)?;
+    with(|app| app.interface = Some(view));
+    layout();
+
+    let script = CoTaskMemPWSTR::from(BRIDGE_JS);
+    let page = webview.clone();
+    let added =
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, _| {
+            result?;
+            unsafe { page.Navigate(w!("https://ui.orie.invalid/index.html?root=chrome"))? };
+            // A tab given on the command line loads now.
+            if let Some(Some((id, url))) = with(|app| {
+                app.model
+                    .active_tab()
+                    .filter(|t| !t.empty())
+                    .map(|t| (t.id.clone(), t.url.clone()))
+            }) {
+                run_effects(vec![Effect::Navigate(id, url)]);
+            }
+            Ok(())
+        }));
+    unsafe { webview.AddScriptToExecuteOnDocumentCreated(*script.as_ref().as_pcwstr(), &added) }
 }
 
-fn navigate(webview: &ICoreWebView2, url: &str) -> Result<()> {
-    let url = CoTaskMemPWSTR::from(url);
-    unsafe { webview.Navigate(*url.as_ref().as_pcwstr()) }
+fn from_interface(source: &str, message: &str) {
+    let Some(Some(answer)) = with(|app| bridge::respond(&mut app.model, source, message)) else {
+        return;
+    };
+    post(&answer.reply);
+    let first = with(|app| !std::mem::replace(&mut app.said_ready, true));
+    if first == Some(true) {
+        log_timing("interface-ready");
+        focus_current();
+    }
+    run_effects(answer.effects);
+    sync(answer.changed);
 }
 
-fn show_start_page(webview: &ICoreWebView2) -> Result<()> {
-    let background = unsafe { GetSysColor(COLOR_WINDOW) };
-    let foreground = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
-    let background = format!(
-        "#{:02x}{:02x}{:02x}",
-        background & 0xFF,
-        (background >> 8) & 0xFF,
-        (background >> 16) & 0xFF
-    );
-    let foreground = format!(
-        "#{:02x}{:02x}{:02x}",
-        foreground & 0xFF,
-        (foreground >> 8) & 0xFF,
-        (foreground >> 16) & 0xFF
-    );
-    let html = format!(
-        "<!doctype html><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\"><style>\
-         html,body{{min-height:100%;margin:0;background:{background};color:{foreground};font-family:'Segoe UI',sans-serif}}\
-         body{{display:grid;place-items:center}}main{{text-align:center}}h1{{font-size:2rem;font-weight:500}}\
-         p{{opacity:.72}}</style><main><h1>Orie</h1><p>Search or enter an address above.</p></main>"
-    );
-    let html = CoTaskMemPWSTR::from(html.as_str());
-    unsafe { webview.NavigateToString(*html.as_ref().as_pcwstr()) }
-}
-
-fn focus_address(address: HWND) {
-    unsafe {
-        let _ = SetFocus(Some(address));
-        SendMessageW(address, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+fn post(message: &str) {
+    if let Some(Some(webview)) = with(|app| app.interface.as_ref().map(|v| v.webview.clone())) {
+        let message = wide(message);
+        unsafe {
+            let _ = webview.PostWebMessageAsJson(PCWSTR(message.as_ptr()));
+        }
     }
 }
 
-fn state_mut(hwnd: HWND) -> Option<&'static mut AppState> {
-    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut AppState;
-    unsafe { pointer.as_mut() }
+/// A command from this side (a shortcut), as if the interface had sent it.
+fn command(command: Value) {
+    let mut effects = Vec::new();
+    let ok = with(|app| app.model.command(&command, &mut effects).is_ok());
+    if ok == Some(true) {
+        run_effects(effects);
+        sync(true);
+    }
+}
+
+fn page(id: &str) -> Option<(ICoreWebView2Controller, ICoreWebView2)> {
+    with(|app| {
+        app.pages
+            .get(id)
+            .map(|v| (v.controller.clone(), v.webview.clone()))
+    })
+    .flatten()
+}
+
+fn run_effects(effects: Vec<Effect>) {
+    let Some(hwnd) = with(|app| app.hwnd) else {
+        return;
+    };
+    for effect in effects {
+        match effect {
+            Effect::Navigate(id, url) => match page(&id) {
+                Some((_, webview)) => navigate(&id, &webview, &url),
+                None => make_page(id),
+            },
+            Effect::Back(id) => {
+                if let Some((_, w)) = page(&id) {
+                    let _ = unsafe { w.GoBack() };
+                }
+            }
+            Effect::Forward(id) => {
+                if let Some((_, w)) = page(&id) {
+                    let _ = unsafe { w.GoForward() };
+                }
+            }
+            Effect::Reload(id) => {
+                if let Some((_, w)) = page(&id) {
+                    let _ = unsafe { w.Reload() };
+                }
+            }
+            Effect::Stop(id) => {
+                if let Some((_, w)) = page(&id) {
+                    let _ = unsafe { w.Stop() };
+                }
+            }
+            Effect::ClosePage(id) => {
+                if let Some(Some(view)) = with(|app| app.pages.remove(&id)) {
+                    let _ = unsafe { view.controller.Close() };
+                }
+            }
+            Effect::Minimize => {
+                let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            }
+            Effect::ToggleMaximize => {
+                let how = if unsafe { IsZoomed(hwnd) }.as_bool() {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                let _ = unsafe { ShowWindow(hwnd, how) };
+            }
+            Effect::Close => {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            Effect::Drag => take_hold(hwnd, HTCAPTION),
+            Effect::Resize(edge) => {
+                let hit = match edge.as_str() {
+                    "top" => HTTOP,
+                    "bottom" => HTBOTTOM,
+                    "left" => HTLEFT,
+                    "right" => HTRIGHT,
+                    "top-left" => HTTOPLEFT,
+                    "top-right" => HTTOPRIGHT,
+                    "bottom-left" => HTBOTTOMLEFT,
+                    "bottom-right" => HTBOTTOMRIGHT,
+                    _ => continue,
+                };
+                take_hold(hwnd, hit);
+            }
+            Effect::FocusInterface => {
+                with(|app| app.focus_page = false);
+                focus_interface();
+            }
+            Effect::FocusPage => {
+                with(|app| app.focus_page = true);
+            }
+        }
+    }
+}
+
+/// Hand a press in the interface to Windows' own move or size loop.
+fn take_hold(hwnd: HWND, hit: u32) {
+    let mut at = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut at);
+        let _ = ReleaseCapture();
+        let packed = ((at.y as u32) << 16) | (at.x as u32 & 0xFFFF);
+        let _ = PostMessageW(
+            Some(hwnd),
+            WM_NCLBUTTONDOWN,
+            WPARAM(hit as usize),
+            LPARAM(packed as i32 as isize),
+        );
+    }
+}
+
+fn navigate(id: &str, webview: &ICoreWebView2, url: &str) {
+    let address = CoTaskMemPWSTR::from(url);
+    if unsafe { webview.Navigate(*address.as_ref().as_pcwstr()) }.is_err() {
+        with(|app| {
+            if let Some(tab) = app.model.tab_mut(id) {
+                tab.loading = false;
+            }
+        });
+        sync(true);
+    }
+}
+
+fn make_page(id: String) {
+    let environment = with(|app| {
+        if !app.making.insert(id.clone()) {
+            return None;
+        }
+        app.environment.clone()
+    })
+    .flatten();
+    let Some(environment) = environment else {
+        return;
+    };
+    let made = make_controller(&environment, move |view| {
+        // The tab may have been closed while its page was being made.
+        let url = with(|app| {
+            app.making.remove(&id);
+            app.model.tab(&id).map(|t| t.url.clone())
+        })
+        .flatten();
+        let Some(url) = url else {
+            let _ = unsafe { view.controller.Close() };
+            return;
+        };
+        if let Err(error) = watch_page(&id, &view) {
+            show_error(&format!("Could not set up the page: {error}"));
+        }
+        let webview = view.webview.clone();
+        let _ = unsafe { view.controller.SetIsVisible(false) };
+        with(|app| app.pages.insert(id.clone(), view));
+        navigate(&id, &webview, &url);
+        sync(false);
+    });
+    if let Err(error) = made {
+        show_error(&format!("Could not make a page: {error}"));
+    }
+}
+
+/// Keep the tab's title, address and buttons in step with its page.
+fn watch_page(id: &str, view: &View) -> Result<()> {
+    fn change(id: &str, f: impl FnOnce(&mut crate::model::Tab)) {
+        with(|app| {
+            if let Some(tab) = app.model.tab_mut(id) {
+                f(tab)
+            }
+        });
+        sync(true);
+    }
+    let webview = &view.webview;
+    let mut token = 0i64;
+    unsafe {
+        let tab = id.to_owned();
+        webview.add_DocumentTitleChanged(
+            &DocumentTitleChangedEventHandler::create(Box::new(move |w, _| {
+                let Some(w) = w else { return Ok(()) };
+                let mut title = PWSTR::null();
+                w.DocumentTitle(&mut title)?;
+                let title = take_pwstr(title);
+                change(&tab, |t| t.title = title);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let tab = id.to_owned();
+        webview.add_SourceChanged(
+            &SourceChangedEventHandler::create(Box::new(move |w, _| {
+                let Some(w) = w else { return Ok(()) };
+                let mut source = PWSTR::null();
+                w.Source(&mut source)?;
+                let source = take_pwstr(source);
+                if !source.is_empty() && source != "about:blank" {
+                    change(&tab, |t| t.url = source);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let tab = id.to_owned();
+        webview.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, _| {
+                change(&tab, |t| t.loading = true);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let tab = id.to_owned();
+        webview.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                change(&tab, |t| t.loading = false);
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let tab = id.to_owned();
+        webview.add_HistoryChanged(
+            &HistoryChangedEventHandler::create(Box::new(move |w, _| {
+                let Some(w) = w else { return Ok(()) };
+                let mut back = BOOL::default();
+                let mut forward = BOOL::default();
+                w.CanGoBack(&mut back)?;
+                w.CanGoForward(&mut forward)?;
+                change(&tab, |t| {
+                    t.can_go_back = back.as_bool();
+                    t.can_go_forward = forward.as_bool();
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        // Links that ask for a new window open in a new tab.
+        webview.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new(|_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let uri = take_pwstr(uri);
+                args.SetHandled(true)?;
+                if uri.starts_with("http://") || uri.starts_with("https://") {
+                    command(json!({ "do": "tab.new", "url": uri }));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+    watch_keys(&view.controller)
+}
+
+fn down(key: u16) -> bool {
+    unsafe { GetKeyState(key as i32) < 0 }
+}
+
+fn watch_keys(controller: &ICoreWebView2Controller) -> Result<()> {
+    let mut token = 0i64;
+    let handler = AcceleratorKeyPressedEventHandler::create(Box::new(|_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+        let mut key = 0u32;
+        unsafe {
+            args.KeyEventKind(&mut kind)?;
+            args.VirtualKey(&mut key)?;
+        }
+        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+        {
+            return Ok(());
+        }
+        let (ctrl, alt, shift) = (down(VK_CONTROL.0), down(VK_MENU.0), down(VK_SHIFT.0));
+        let key = key as u16;
+        let letter = |c: char| ctrl && !alt && !shift && key == c as u16;
+        let action = if letter('L') {
+            KEY_FIELD
+        } else if letter('T') {
+            KEY_NEW
+        } else if letter('W') {
+            KEY_CLOSE
+        } else if letter('R') || key == VK_F5.0 {
+            KEY_RELOAD
+        } else if alt && key == VK_LEFT.0 {
+            KEY_BACK
+        } else if alt && key == VK_RIGHT.0 {
+            KEY_FORWARD
+        } else if key == VK_ESCAPE.0 && with(|app| app.model.field_over_page()) == Some(true) {
+            KEY_ESCAPE
+        } else {
+            return Ok(());
+        };
+        unsafe { args.SetHandled(true)? };
+        // Other WebView2 calls are refused inside this event.
+        if let Some(hwnd) = with(|app| app.hwnd) {
+            unsafe { PostMessageW(Some(hwnd), WM_ORIE_KEY, WPARAM(action), LPARAM(0))? };
+        }
+        Ok(())
+    }));
+    unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }
+}
+
+fn focus_interface() {
+    if let Some(Some(c)) = with(|app| app.interface.as_ref().map(|v| v.controller.clone())) {
+        let _ = unsafe { c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+    }
+}
+
+/// The keys to whatever should have them now.
+fn focus_current() {
+    let page = with(|app| {
+        let shown = app.model.shown();
+        shown
+            .first()
+            .and_then(|s| app.pages.get(&s.id))
+            .map(|v| v.controller.clone())
+    })
+    .flatten();
+    match page {
+        Some(c) => {
+            let _ = unsafe { c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        }
+        None => focus_interface(),
+    }
+}
+
+/// Put the pages where they belong and, if asked, tell the interface.
+fn sync(state: bool) {
+    let Some((hwnd, message, views, focus, title)) = with(|app| {
+        let shown = app.model.shown();
+        let views: Vec<_> = app
+            .pages
+            .iter()
+            .map(|(id, v)| {
+                let slot = shown.iter().find(|s| &s.id == id).cloned();
+                (v.controller.clone(), slot)
+            })
+            .collect();
+        let focus = if app.focus_page {
+            shown
+                .first()
+                .and_then(|s| app.pages.get(&s.id))
+                .map(|v| v.controller.clone())
+        } else {
+            None
+        };
+        if focus.is_some() {
+            app.focus_page = false;
+        }
+        let title = app.model.active_tab().map(|t| t.title.clone());
+        let message = state.then(|| bridge::state_message(&mut app.model));
+        (app.hwnd, message, views, focus, title)
+    }) else {
+        return;
+    };
+
+    let scale = unsafe { GetDpiForWindow(hwnd) } as f64 / 96.0;
+    let px = |v: f64| (v * scale).round() as i32;
+    for (controller, slot) in views {
+        unsafe {
+            match slot {
+                Some(s) => {
+                    let _ = controller.SetBounds(RECT {
+                        left: px(s.x),
+                        top: px(s.y),
+                        right: px(s.x + s.width),
+                        bottom: px(s.y + s.height),
+                    });
+                    let _ = controller.SetIsVisible(true);
+                }
+                None => {
+                    let _ = controller.SetIsVisible(false);
+                }
+            }
+        }
+    }
+    if let Some(c) = focus {
+        let _ = unsafe { c.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+    }
+    if let Some(title) = title {
+        let title = wide(&format!("{title} - Orie"));
+        let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(title.as_ptr())) };
+    }
+    if let Some(message) = message {
+        post(&message);
+    }
+}
+
+/// The interface fills the window.
+fn layout() {
+    let Some(Some((hwnd, controller))) = with(|app| {
+        app.interface
+            .as_ref()
+            .map(|v| (app.hwnd, v.controller.clone()))
+    }) else {
+        return;
+    };
+    let mut rect = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut rect).is_ok() {
+            let _ = controller.SetBounds(rect);
+            let _ = controller.SetIsVisible(true);
+        }
+    }
+}
+
+fn controllers() -> Vec<ICoreWebView2Controller> {
+    with(|app| {
+        app.pages
+            .values()
+            .chain(app.interface.iter())
+            .map(|v| v.controller.clone())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 unsafe extern "system" fn window_proc(
@@ -411,98 +818,66 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        if message == WM_NCCREATE {
-            let create =
-                &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
-        }
-        let Some(state) = state_mut(hwnd) else {
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        };
-
         match message {
-            WM_CREATE => {
-                if let Err(error) = create_chrome(hwnd, state) {
-                    show_runtime_error(hwnd, &format!("Could not create the address bar: {error}"));
-                    return LRESULT(-1);
+            // No title bar: the interface draws the window's buttons. The
+            // side and bottom borders stay Windows' own.
+            WM_NCCALCSIZE if wparam.0 != 0 => {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let top = params.rgrc[0].top;
+                let result = DefWindowProcW(hwnd, message, wparam, lparam);
+                if result.0 != 0 {
+                    return result;
                 }
+                let frame = if IsZoomed(hwnd).as_bool() {
+                    let dpi = GetDpiForWindow(hwnd);
+                    GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+                } else {
+                    0
+                };
+                params.rgrc[0].top = top + frame;
                 LRESULT(0)
             }
             WM_SIZE => {
-                layout_chrome(hwnd, state);
-                if let Some(target) = state
-                    .graphics
-                    .as_ref()
-                    .and_then(|graphics| graphics.target.as_ref())
-                {
-                    let mut rect = RECT::default();
-                    if GetClientRect(hwnd, &mut rect).is_ok() {
-                        let _ = target.Resize(&D2D_SIZE_U {
-                            width: rect.right.max(1) as u32,
-                            height: rect.bottom.max(1) as u32,
-                        });
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    // Nothing is drawn while nobody can see it.
+                    for c in controllers() {
+                        let _ = c.SetIsVisible(false);
                     }
-                }
-                if let Some(controller) = &state.controller {
-                    let mut rect = RECT::default();
-                    if GetClientRect(hwnd, &mut rect).is_ok() {
-                        let _ = controller.SetBounds(RECT {
-                            left: 0,
-                            top: HEADER_HEIGHT,
-                            right: rect.right,
-                            bottom: rect.bottom.max(HEADER_HEIGHT),
-                        });
-                    }
+                } else {
+                    let zoomed = IsZoomed(hwnd).as_bool();
+                    let changed =
+                        with(|app| std::mem::replace(&mut app.model.maximized, zoomed) != zoomed);
+                    layout();
+                    sync(changed == Some(true));
                 }
                 LRESULT(0)
             }
-            WM_START_WEBVIEW => {
-                if let Err(error) = start_webview(hwnd, &state.data_dir) {
-                    show_runtime_error(hwnd, &format!("WebView2 could not start: {error}"));
+            WM_MOVE => {
+                for c in controllers() {
+                    let _ = c.NotifyParentWindowPositionChanged();
                 }
                 LRESULT(0)
             }
-            WM_COMMAND if wparam.0 & 0xFFFF == NAVIGATE_ID => {
-                let text = get_text(state.address);
-                if let Some(url) = crate::resolve_address(&text) {
-                    let address_text = wide(&url);
-                    let _ = SetWindowTextW(state.address, PCWSTR(address_text.as_ptr()));
-                    if let Some(webview) = &state.webview {
-                        if let Err(error) = navigate(webview, &url) {
-                            show_runtime_error(hwnd, &format!("Could not navigate: {error}"));
-                        }
-                    } else {
-                        state.pending_url = Some(url);
-                    }
-                    if !state.navigation_logged {
-                        state.navigation_logged = true;
-                        if let Some(started) = STARTED.get() {
-                            if let Err(error) =
-                                log_timing(&state.log_path, *started, "first-navigation-start")
-                            {
-                                show_runtime_error(
-                                    hwnd,
-                                    &format!("Could not write startup timing log: {error}"),
-                                );
-                            }
-                        }
-                    }
+            WM_SETFOCUS => {
+                focus_current();
+                LRESULT(0)
+            }
+            WM_ORIE_KEY => {
+                match wparam.0 {
+                    KEY_FIELD => command(json!({ "do": "field.open" })),
+                    KEY_NEW => command(json!({ "do": "tab.new" })),
+                    KEY_CLOSE => command(json!({ "do": "tab.closeFront" })),
+                    KEY_RELOAD => command(json!({ "do": "tab.reload" })),
+                    KEY_BACK => command(json!({ "do": "tab.back" })),
+                    KEY_FORWARD => command(json!({ "do": "tab.forward" })),
+                    KEY_ESCAPE => command(json!({ "do": "field.close" })),
+                    _ => {}
                 }
-                LRESULT(0)
-            }
-            WM_PAINT => {
-                let mut paint = PAINTSTRUCT::default();
-                let _ = BeginPaint(hwnd, &mut paint);
-                paint_chrome(hwnd, state);
-                let _ = EndPaint(hwnd, &paint);
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let _ = PostQuitMessage(0);
+                PostQuitMessage(0);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, message, wparam, lparam),
@@ -510,200 +885,36 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-unsafe fn create_chrome(hwnd: HWND, state: &mut AppState) -> Result<()> {
-    let address = CreateWindowExW(
-        WS_EX_CLIENTEDGE,
-        w!("EDIT"),
-        w!(""),
-        WS_CHILD
-            | WS_VISIBLE
-            | WS_TABSTOP
-            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        150,
-        15,
-        700,
-        34,
-        Some(hwnd),
-        Some(HMENU(ADDRESS_ID as *mut c_void)),
-        Some(HINSTANCE(GetModuleHandleW(None)?.0)),
-        None,
-    )?;
-    SendMessageW(
-        address,
-        EM_SETCUEBANNER,
-        Some(WPARAM(1)),
-        Some(LPARAM(w!("Search or enter address").0 as isize)),
-    );
-    let _ = SetWindowSubclass(address, Some(address_subclass), 1, hwnd.0 as usize);
-    state.address = address;
-    state.graphics = create_graphics().ok();
-    layout_chrome(hwnd, state);
-    Ok(())
-}
-
-unsafe fn create_graphics() -> Result<Graphics> {
-    let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-    let dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory =
-        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-    let text = dwrite.CreateTextFormat(
-        w!("Segoe UI"),
-        None,
-        DWRITE_FONT_WEIGHT_MEDIUM,
-        DWRITE_FONT_STYLE_NORMAL,
-        DWRITE_FONT_STRETCH_NORMAL,
-        13.0,
-        w!("en-us"),
-    )?;
-    Ok(Graphics {
-        d2d,
-        text,
-        target: None,
-    })
-}
-
-unsafe fn layout_chrome(hwnd: HWND, state: &AppState) {
-    if state.address.is_invalid() {
-        return;
-    }
-    let mut rect = RECT::default();
-    if GetClientRect(hwnd, &mut rect).is_ok() {
-        let width = (rect.right - 174).max(120);
-        let _ = MoveWindow(state.address, 150, 15, width, 34, true);
-    }
-}
-
-unsafe fn paint_chrome(hwnd: HWND, state: &mut AppState) {
-    let Some(graphics) = &mut state.graphics else {
-        return;
-    };
-    let mut client = RECT::default();
-    if GetClientRect(hwnd, &mut client).is_err() {
-        return;
-    }
-    if graphics.target.is_none() {
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_UNKNOWN,
-                alphaMode: D2D1_ALPHA_MODE_UNKNOWN,
-            },
-            ..Default::default()
-        };
-        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U {
-                width: client.right.max(1) as u32,
-                height: client.bottom.max(1) as u32,
-            },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        graphics.target = graphics
-            .d2d
-            .CreateHwndRenderTarget(&props, &hwnd_props)
-            .ok();
-    }
-    let Some(target) = &graphics.target else {
-        return;
-    };
-
-    let background = D2D1_COLOR_F {
-        r: 0.957,
-        g: 0.957,
-        b: 0.957,
-        a: 1.0,
-    };
-    let ink = D2D1_COLOR_F {
-        r: 0.09,
-        g: 0.09,
-        b: 0.09,
-        a: 1.0,
-    };
-    let Ok(brush) = target.CreateSolidColorBrush(&ink, None) else {
-        return;
-    };
-    target.BeginDraw();
-    target.Clear(Some(&background));
-    let label = D2D_RECT_F {
-        left: 24.0,
-        top: 20.0,
-        right: 132.0,
-        bottom: 44.0,
-    };
-    let label_text: Vec<u16> = "Orie".encode_utf16().collect();
-    let _ = target.DrawText(
-        &label_text,
-        &graphics.text,
-        &label,
-        &brush,
-        D2D1_DRAW_TEXT_OPTIONS_NONE,
-        DWRITE_MEASURING_MODE_NATURAL,
-    );
-    let divider = D2D_RECT_F {
-        left: 0.0,
-        top: HEADER_HEIGHT as f32 - 1.0,
-        right: client.right as f32,
-        bottom: HEADER_HEIGHT as f32,
-    };
-    let _ = target.FillRectangle(&divider, &brush);
-    let _ = target.EndDraw(None, None);
-}
-
-unsafe extern "system" fn address_subclass(
-    hwnd: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-    _subclass_id: usize,
-    parent_data: usize,
-) -> LRESULT {
-    if message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-        && wparam.0 == VK_L.0 as usize
-        && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
-    {
-        focus_address(hwnd);
-        return LRESULT(0);
-    }
-    if message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-        && wparam.0 == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 as usize
-    {
-        let parent = HWND(parent_data as *mut c_void);
-        SendMessageW(
-            parent,
-            WM_COMMAND,
-            Some(WPARAM(NAVIGATE_ID)),
-            Some(LPARAM(hwnd.0 as isize)),
-        );
-        return LRESULT(0);
-    }
-    DefSubclassProc(hwnd, message, wparam, lparam)
-}
-
-fn get_text(hwnd: HWND) -> String {
-    unsafe {
-        let length = GetWindowTextLengthW(hwnd).max(0) as usize;
-        let mut text = vec![0u16; length + 1];
-        let read = GetWindowTextW(hwnd, &mut text) as usize;
-        String::from_utf16_lossy(&text[..read])
-    }
-}
-
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn log_timing(path: &Path, started: Instant, event: &str) -> std::io::Result<()> {
+fn log_timing(event: &str) {
+    let Some((path, started)) = with(|app| (app.log.clone(), app.started)) else {
+        return;
+    };
+    // A log that can't be written is no reason to stop the browser.
+    let _ = write_line(
+        &path,
+        &format!("{} ms\t{event}", started.elapsed().as_millis()),
+    );
+}
+
+fn write_line(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{} ms\t{event}", started.elapsed().as_millis())
+    writeln!(file, "{line}")
 }
 
-fn show_runtime_error(hwnd: HWND, message: &str) {
+fn show_error(message: &str) {
+    let hwnd = with(|app| app.hwnd);
     let caption = wide("Orie");
     let message = wide(message);
     unsafe {
-        let _ = MessageBoxW(
-            Some(hwnd),
+        MessageBoxW(
+            hwnd,
             PCWSTR(message.as_ptr()),
             PCWSTR(caption.as_ptr()),
             MB_OK | MB_ICONERROR,
